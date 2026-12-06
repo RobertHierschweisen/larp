@@ -24,9 +24,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod haptics;
 pub mod mouse;
 mod taps;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -54,9 +56,11 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set,
+/// and the actuator haptics player (`LARP_DS_HAPTICS`, on unless set to `0`).
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    haptics::install();
 }
 
 /// The documented errors.
