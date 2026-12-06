@@ -215,6 +215,10 @@ pub(super) fn encode_multi_position(mode: u8, strengths: [u8; 10], frequency_hz:
 
 /// Sony's uniform zone-bitmask form across all 10 zones (`force` in `0..=7`).
 fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
+    // Mode 0x26 with every zone enabled and force 0 latches DualSense R2 (#875).
+    if force == 0 {
+        return effect_off();
+    }
     let mut effect = [0u8; 11];
     effect[0] = mode;
     effect[1] = 0xFF; // zones 0..7
@@ -934,12 +938,19 @@ mod host {
         }
     }
 
-    /// Asks every open pad to stop its motors (the game is ending: a pad
-    /// left rumbling would run on until it is switched off). Their readers
+    /// Asks every open pad to stop its motors and release DualSense adaptive
+    /// triggers (the game is ending: a pad left rumbling or with latched trigger
+    /// resistance would stay active until switched off, #875). Their readers
     /// send it with their next report, within a few milliseconds.
     pub(in super::super) fn stop_rumble() -> bool {
+        *super::HOOKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
+        *super::LEVELS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
         }
@@ -1828,6 +1839,20 @@ mod tests {
         }
         eprintln!("sending the fixed trigger effect for 8 seconds");
         std::thread::sleep(Duration::from_secs(8));
+    }
+
+    #[test]
+    fn zero_strength_vibration_range_releases_trigger_off() {
+        // #875: mode 0x26 with strength 0 must emit effect_off (0x05), not an
+        // all-zones-enabled payload with force=0 (which DualSense latches stiff).
+        assert_eq!(zone_effect(0x26, 0, 40), effect_off());
+        assert_eq!(zone_effect(0x21, 0, 0), effect_off());
+        let active = Triggers {
+            left: [0; 11],
+            right: vibration(0.5),
+        };
+        let released = resolve_trigger_transition(active, Triggers::default());
+        assert_eq!(released.right, effect_off());
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
