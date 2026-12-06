@@ -245,9 +245,11 @@ unsafe fn take(group: usize) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub(super) unsafe fn apply_asked(base: usize, size: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let enabled = match std::env::var("LARP_DS_HAPTICS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
@@ -320,6 +322,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             return;
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
+        FlushInstructionCache(GetCurrentProcess(), at as _, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     if let Err(e) = std::thread::Builder::new()
@@ -380,19 +383,32 @@ mod player {
             return;
         }
         let mut announced = false;
+        let mut warned_duplicate = false;
         loop {
+            let mut wait = Duration::from_secs(3);
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
                     announced = false;
+                    if windows_duplicate(&name) && !warned_duplicate {
+                        warned_duplicate = true;
+                        tracing::warn!(
+                            name,
+                            "haptics: only a leftover Windows audio device is present; the actuators may stay silent until the controller's USB audio returns"
+                        );
+                    }
+                    if !windows_duplicate(&name) {
+                        warned_duplicate = false;
+                    }
                     // SAFETY: as above.
                     if let Err(e) = unsafe { play(&device, &name) } {
                         tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                        wait = Duration::from_millis(400);
                     }
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
+                        "haptics: no 4-channel DualSense audio endpoint (the actuator output exists on USB, not Bluetooth); looking again"
                     );
                     announced = true;
                 }
@@ -402,7 +418,7 @@ mod player {
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(wait);
         }
     }
 
@@ -411,7 +427,18 @@ mod player {
         name.contains("DualSense") || name.contains("Wireless Controller")
     }
 
-    /// The controller's endpoint: a render endpoint by its name, with 4 channels.
+    /// Windows keeps a dead copy when the controller reconnects:
+    /// `Speakers (2- DualSense Wireless Controller)`. That endpoint accepts a
+    /// client and then returns `AUDCLNT_E_DEVICE_INVALIDATED` (`0x88890004`).
+    pub(super) fn windows_duplicate(name: &str) -> bool {
+        name.split('(').skip(1).any(|rest| {
+            let rest = rest.trim_start();
+            rest.chars().next().is_some_and(|c| c.is_ascii_digit()) && rest.contains("- ")
+        })
+    }
+
+    /// The controller's actuator endpoint: a 4-channel render device. A live
+    /// name wins over a numbered Windows leftover.
     unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
@@ -419,6 +446,7 @@ mod player {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let mut found = Vec::new();
             for i in 0..list.GetCount()? {
                 let device = list.Item(i)?;
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
@@ -442,10 +470,11 @@ mod player {
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
                 if channels == 4 {
-                    return Ok(Some((device, name)));
+                    found.push((device, name));
                 }
             }
-            Ok(None)
+            found.sort_by_key(|(_, name)| windows_duplicate(name));
+            Ok(found.into_iter().next())
         }
     }
 
@@ -622,5 +651,11 @@ mod tests {
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
+        assert!(player::windows_duplicate(
+            "Speakers (2- DualSense Wireless Controller)"
+        ));
+        assert!(!player::windows_duplicate(
+            "Speakers (DualSense Wireless Controller)"
+        ));
     }
 }
